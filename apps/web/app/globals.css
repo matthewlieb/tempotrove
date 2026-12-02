@@ -144,7 +144,7 @@ textarea {
 
 .topbar,
 .scrim,
-.sidebar-close {
+.icon-btn.sidebar-close {
   display: none;
 }
 
@@ -266,17 +266,6 @@ textarea {
 
 .chat-row[data-active="true"] {
   background: var(--raised);
-}
-
-.chat-row[data-active="true"]::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 12px;
-  bottom: 12px;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--accent);
 }
 
 .chat-open {
@@ -940,7 +929,7 @@ textarea {
     transition: transform 0.34s var(--ease-out), visibility 0s;
   }
 
-  .sidebar-close {
+  .icon-btn.sidebar-close {
     display: inline-grid;
     width: 44px;
     height: 44px;
