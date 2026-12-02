@@ -40,3 +40,27 @@ def test_skill_only_references_real_tools():
 def test_approval_map_only_references_real_tools():
     gated = set(factory._interrupt_on_map()) - {"write_file", "edit_file"}
     assert gated <= _tool_names()
+
+
+def test_saved_key_lookup_failure_falls_back_to_server_model(monkeypatch):
+    """Key storage being down must not take chat down with it."""
+    from src.auth import user_llm_keys
+
+    def boom(_user_id):
+        raise ConnectionError("key storage unreachable")
+
+    built = {}
+
+    def fake_compile(model, spotify_token=None, spotify_user_id=None):
+        built["user"] = spotify_user_id
+        return object()
+
+    monkeypatch.setattr(user_llm_keys, "load_decrypted_secrets", boom)
+    monkeypatch.setattr(factory, "_compile_deep_agent_with_model", fake_compile)
+    monkeypatch.setattr(factory, "_deepagents_model", lambda: "server-model")
+    factory.invalidate_user_agent_cache("user_lookup_down")
+    try:
+        assert factory.get_agent_for_spotify_user("user_lookup_down") is not None
+        assert built["user"] == "user_lookup_down"
+    finally:
+        factory.invalidate_user_agent_cache("user_lookup_down")

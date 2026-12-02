@@ -1111,10 +1111,16 @@ async def chat_stream(request: Request):
 
             set_spotify_user_context(session_uid)
             try:
-                _ensure_agent_loaded()
-                from src.agent.factory import get_agent_for_spotify_user
+                try:
+                    _ensure_agent_loaded()
+                    from src.agent.factory import get_agent_for_spotify_user
 
-                agent = get_agent_for_spotify_user(session_uid)
+                    agent = get_agent_for_spotify_user(session_uid)
+                except Exception as e:
+                    # Without this the stream would end silently and the UI would show nothing.
+                    _LOG.exception("chat stream agent setup failed")
+                    yield _sse("error", {"message": f"Could not start the assistant: {e}", "request_id": request_id})
+                    return
                 final_msgs: list = []
                 streamed_chunks: list[str] = []
                 try:

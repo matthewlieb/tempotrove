@@ -13,6 +13,7 @@ already inserts `create_summarization_middleware` with the resolved model and ba
 
 from __future__ import annotations
 
+import logging
 import os
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -25,6 +26,8 @@ from langchain_core.tools import BaseTool
 
 from src.tools.tavily_tools import music_web_search_tool
 from src.tools.spotify_tools import get_spotify_tools
+
+_LOG = logging.getLogger(__name__)
 
 _USER_AGENT_CACHE: OrderedDict[str, Any] = OrderedDict()
 _USER_AGENT_CACHE_MAX = 48
@@ -423,7 +426,12 @@ def get_agent_for_spotify_user(spotify_user_id: str | None) -> Any:
 
     from src.auth.user_llm_keys import load_decrypted_secrets
 
-    secrets = load_decrypted_secrets(uid)
+    try:
+        secrets = load_decrypted_secrets(uid)
+    except Exception:
+        # Key storage (Supabase) unreachable: chat must still work on the server's own key.
+        _LOG.warning("Saved LLM key lookup failed for this user; using server keys", exc_info=True)
+        secrets = None
     model = _chat_model_for_user_secrets(secrets) if secrets else _deepagents_model()
     graph = _compile_deep_agent_with_model(
         model,
