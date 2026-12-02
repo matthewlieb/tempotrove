@@ -27,11 +27,11 @@ jobs:
           pip install pip-audit
           pip install -e ".[dev,mcp]"
 
-      - name: Run pip-audit
-        run: pip-audit
-
       - name: Tests (offline)
         run: python -m pytest tests -q
+
+      - name: Run pip-audit
+        run: pip-audit
 
   web:
     name: Next.js (lint, build, npm audit)
