@@ -16,6 +16,7 @@
 | `docs/LAUNCH_CHECKLIST.md` | Pre-launch security & ops checklist |
 | `docs/COSTS_AND_BILLING.md` | Who pays for DB, LLM, hosting |
 | `docs/BYOK.md` | BYOK: encrypted keys; **OpenAI BYOK defaults to `gpt-4o-mini`** unless `DEEPAGENTS_MODEL` overrides |
+| `docs/MCP.md` | Local MCP server (`tempotrove-mcp`): the Spotify + search tools for Claude Desktop, Claude Code, and other MCP clients |
 | `docs/ROADMAP.md` | Next steps + future WhatsApp / messaging |
 
 ## Layout
@@ -25,6 +26,9 @@
 | `src/web/app.py` | FastAPI: `/chat`, `/auth/*`, `/health`, `/health/ready` |
 | `apps/web` | Next.js UI (Vercel). Browser calls **`/api/agent/*`**; **`app/api/agent/[[...path]]/route.ts`** server-proxies to FastAPI (`AGENT_API_URL`) so embedded browsers avoid cross-port fetches and get JSON if the API is down. |
 | `src/agent/factory.py` | [`create_deep_agent`](https://reference.langchain.com/python/deepagents/) only — LangGraph graph + built-in planning / filesystem / summarization |
+| `src/tools/spotify_tools.py` | Spotify tools (search, discovery, library reads, playlist writes). Follows Spotify's [February 2026 Development Mode API](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide): no recommendations / related artists / top tracks, search capped at 10 per request |
+| `src/mcp_server.py` | The same tools as a local stdio MCP server (see `docs/MCP.md`) |
+| `tests/` | Offline tests for the tool layer: `pip install -e ".[dev]" && python -m pytest tests` |
 | `supabase/taste_memory.sql` | Postgres + pgvector + `spotify_users` + RPC |
 
 **You are not missing a piece** if you assumed: Vercel frontend + separate API + Spotify OAuth on the API host — that is the intended split. OAuth flow matches the usual pattern (like `spotify-imessage`): authorize on Spotify → redirect to **API** `/auth/callback` → session cookie → UI talks to API (here via same-origin proxy).

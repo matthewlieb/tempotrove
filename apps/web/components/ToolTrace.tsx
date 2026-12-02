@@ -1,6 +1,6 @@
 "use client";
 
-import type { CSSProperties } from "react";
+import { ChevronRightIcon } from "./Icons";
 
 export type ToolTraceEntry =
   | {
@@ -46,91 +46,105 @@ export function normalizeToolTrace(raw: unknown): ToolTraceEntry[] {
   return out;
 }
 
-const cardBase: CSSProperties = {
-  marginTop: 8,
-  padding: "10px 12px",
-  borderRadius: 10,
-  fontSize: 12,
-  lineHeight: 1.4,
-  border: "1px solid rgba(127, 200, 255, 0.35)",
-  background: "rgba(127, 200, 255, 0.08)",
-  color: "#e5e7eb",
-  textAlign: "left" as const,
+/** [while running, once finished] */
+const LABELS: Record<string, [string, string]> = {
+  music_web_search: ["Searching the web", "Searched the web"],
+  spotify_search_tracks: ["Searching Spotify tracks", "Searched Spotify tracks"],
+  spotify_search_artists: ["Looking up artists", "Looked up artists"],
+  spotify_get_artist_tracks: ["Getting an artist’s tracks", "Got an artist’s tracks"],
+  spotify_get_artist_top_tracks: ["Getting an artist’s tracks", "Got an artist’s tracks"],
+  spotify_get_artist_releases: ["Checking recent releases", "Checked recent releases"],
+  spotify_discover_tracks: ["Finding tracks you haven’t saved", "Found tracks you haven’t saved"],
+  spotify_get_top_items: ["Reading your top listens", "Read your top listens"],
+  spotify_get_recently_played: ["Reading your recent plays", "Read your recent plays"],
+  spotify_get_saved_tracks: ["Reading your Liked Songs", "Read your Liked Songs"],
+  spotify_list_playlists: ["Listing your playlists", "Listed your playlists"],
+  spotify_get_playlist_tracks: ["Reading a playlist", "Read a playlist"],
+  spotify_build_library_profile: ["Reading your listening profile", "Read your listening profile"],
+  spotify_retrieve_taste_memory: ["Recalling your taste notes", "Recalled your taste notes"],
+  spotify_ingest_taste_memory: ["Saving a taste snapshot", "Saved a taste snapshot"],
+  spotify_create_playlist: ["Creating a playlist", "Created a playlist"],
+  spotify_add_to_playlist: ["Adding tracks to a playlist", "Added tracks to a playlist"],
+  spotify_save_tracks: ["Saving to Liked Songs", "Saved to Liked Songs"],
+  write_todos: ["Planning", "Planned the steps"],
+  task: ["Researching in depth", "Researched in depth"],
 };
 
-export function ToolTrace({
-  entries,
-  variant = "inline",
-}: {
-  entries: ToolTraceEntry[];
-  variant?: "inline" | "panel";
-}) {
-  if (!entries.length) return null;
-  const blockMaxH = variant === "panel" ? 200 : 140;
+export function toolLabel(name: string, done = false): string {
+  const hit = LABELS[name];
+  if (hit) return hit[done ? 1 : 0];
+  const plain = name.replace(/^spotify_/, "").replace(/_/g, " ");
+  return plain.charAt(0).toUpperCase() + plain.slice(1);
+}
+
+function countList(v: unknown): number {
+  return typeof v === "string" ? v.split(",").filter((s) => s.trim()).length : 0;
+}
+
+/** One short human-readable line for a tool call's arguments. */
+export function toolDetail(name: string, args: Record<string, unknown>): string {
+  const s = (k: string) => (typeof args[k] === "string" ? (args[k] as string).trim() : "");
+  if (s("query")) return `“${s("query")}”`;
+  if (name === "spotify_create_playlist" && s("name")) return `“${s("name")}”`;
+  if (name === "spotify_add_to_playlist" || name === "spotify_save_tracks") {
+    const n = countList(args.track_uris);
+    return n ? `${n} track${n === 1 ? "" : "s"}` : "";
+  }
+  if (s("artists")) return s("artists");
+  if (s("artist")) return s("artist");
+  if (name === "spotify_get_top_items") {
+    return [s("item_type") || "artists", s("time_range").replace("_", " ")].filter(Boolean).join(", ");
+  }
+  return "";
+}
+
+/** A pending approval, phrased as the action the user is agreeing to. */
+export function describeAction(name: string, args: Record<string, unknown>): string {
+  const n = countList(args.track_uris);
+  const tracks = n ? `${n} track${n === 1 ? "" : "s"}` : "tracks";
+  switch (name) {
+    case "spotify_create_playlist": {
+      const title = typeof args.name === "string" && args.name.trim() ? `“${args.name.trim()}”` : "a new playlist";
+      return `Create ${args.public === true ? "public" : "private"} playlist ${title}`;
+    }
+    case "spotify_add_to_playlist":
+      return `Add ${tracks} to a playlist`;
+    case "spotify_save_tracks":
+      return `Save ${tracks} to your Liked Songs`;
+    case "spotify_ingest_taste_memory":
+      return "Store a snapshot of your top artists and tracks for future recommendations";
+    default:
+      return toolLabel(name);
+  }
+}
+
+/** Collapsed record of what a reply did, expandable for the curious. */
+export function ToolSteps({ entries }: { entries: ToolTraceEntry[] }) {
+  const calls = entries.filter((e): e is Extract<ToolTraceEntry, { kind: "tool_call" }> => e.kind === "tool_call");
+  if (!calls.length) return null;
+  const results = new Map<string, string>();
+  for (const e of entries) {
+    if (e.kind === "tool_result" && e.tool_call_id) results.set(e.tool_call_id, e.content);
+  }
   return (
-    <div
-      style={{
-        marginTop: variant === "panel" ? 0 : 8,
-        width: "100%",
-        ...(variant === "panel"
-          ? {
-              maxHeight: "min(58vh, 520px)",
-              overflowY: "auto" as const,
-              paddingRight: 4,
-            }
-          : {}),
-      }}
-    >
-      {variant === "inline" ? (
-        <div style={{ fontSize: 11, color: "#9ca3af", marginBottom: 4 }}>Tool trace</div>
-      ) : null}
-      {entries.map((e, i) =>
-        e.kind === "tool_call" ? (
-          <div key={`c-${e.id || i}`} style={{ ...cardBase, minWidth: 0 }}>
-            <div style={{ fontWeight: 700, color: "#7fc8ff" }}>Calling {e.name}</div>
-            <pre
-              style={{
-                margin: "8px 0 0",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                fontSize: 11,
-                color: "#d1d5db",
-                maxHeight: blockMaxH,
-                overflow: "auto",
-              }}
-            >
-              {JSON.stringify(e.args, null, 2)}
-            </pre>
-          </div>
-        ) : (
-          <div
-            key={`r-${e.tool_call_id || i}`}
-            style={{
-              ...cardBase,
-              borderColor: "rgba(167, 243, 208, 0.35)",
-              background: "rgba(167, 243, 208, 0.08)",
-              minWidth: 0,
-            }}
-          >
-            <div style={{ fontWeight: 700, color: "#6ee7b7" }}>
-              Result{e.name ? ` · ${e.name}` : ""}
-            </div>
-            <pre
-              style={{
-                margin: "8px 0 0",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                fontSize: 11,
-                color: "#d1d5db",
-                maxHeight: blockMaxH,
-                overflow: "auto",
-              }}
-            >
-              {e.content}
-            </pre>
-          </div>
-        ),
-      )}
-    </div>
+    <details className="steps">
+      <summary>
+        <ChevronRightIcon size={14} />
+        {calls.length === 1 ? toolLabel(calls[0]!.name, true) : `${calls.length} steps`}
+      </summary>
+      <ol>
+        {calls.map((c, i) => {
+          const detail = toolDetail(c.name, c.args);
+          const result = c.id ? results.get(c.id) : undefined;
+          return (
+            <li key={c.id || i}>
+              <span className="step-title">{toolLabel(c.name, true)}</span>
+              {detail ? <span className="step-detail"> · {detail}</span> : null}
+              {result ? <pre className="step-result">{result}</pre> : null}
+            </li>
+          );
+        })}
+      </ol>
+    </details>
   );
 }

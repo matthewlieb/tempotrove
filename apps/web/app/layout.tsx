@@ -6,13 +6,18 @@ const appName = (process.env.NEXT_PUBLIC_APP_NAME || "TempoTrove").trim();
 
 export const metadata: Metadata = {
   title: appName,
-  description: "Music discovery — chat, Spotify, and web research",
+  description: "Find music you haven’t heard yet. Chat with an assistant that knows your Spotify library and builds playlists for you.",
+  appleWebApp: { capable: true, title: appName, statusBarStyle: "black-translucent" },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#0b0b0f",
+  // Draw under the notch / home indicator; the layout pads with env(safe-area-inset-*).
+  viewportFit: "cover",
+  // Shrink the layout when the on-screen keyboard opens so the composer stays visible.
+  interactiveWidget: "resizes-content",
+  themeColor: "#0b1016",
 };
 
 export default function RootLayout({
@@ -21,21 +26,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" style={{ height: "100%" }}>
-      <body
-        style={{
-          margin: 0,
-          minHeight: "100%",
-          height: "100%",
-          fontFamily:
-            "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, Apple Color Emoji, Segoe UI Emoji",
-          background: "#0b0b0f",
-          color: "#f3f4f6",
-        }}
-      >
-        {children}
-      </body>
+    <html lang="en">
+      <body>{children}</body>
     </html>
   );
 }
-

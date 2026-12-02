@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   python:
-    name: Python (install + pip-audit)
+    name: Python (install + pip-audit + tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,10 +25,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pip-audit
-          pip install -e .
+          pip install -e ".[dev,mcp]"
 
       - name: Run pip-audit
         run: pip-audit
+
+      - name: Tests (offline)
+        run: python -m pytest tests -q
 
   web:
     name: Next.js (lint, build, npm audit)
