@@ -3,7 +3,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ChatMarkdown } from "../components/ChatMarkdown";
-import { ToolTrace, normalizeToolTrace, type ToolTraceEntry } from "../components/ToolTrace";
+import {
+  ArrowRightIcon,
+  BrandMark,
+  ChevronDownIcon,
+  CloseIcon,
+  EyeIcon,
+  EyeOffIcon,
+  MenuIcon,
+  PlusIcon,
+  SendIcon,
+  TrashIcon,
+} from "../components/Icons";
+import { ToolSteps, describeAction, normalizeToolTrace, toolLabel, type ToolTraceEntry } from "../components/ToolTrace";
 import { agentApiLabel, agentApiUrl, fetchWithTimeout } from "../lib/agent-api";
 import { readResponseBody } from "../lib/parse-api-response";
 
@@ -187,13 +199,33 @@ function hitlActionCount(hitl: unknown): number {
   return Array.isArray(ar) && ar.length > 0 ? ar.length : 1;
 }
 
-function hitlSummary(hitl: unknown): string {
-  if (!hitl || typeof hitl !== "object") return "Pending tool execution";
-  const ar = (hitl as { action_requests?: { name?: string }[] }).action_requests;
-  if (!Array.isArray(ar) || ar.length === 0) return "Pending tool execution";
-  const name = ar[0]?.name ?? "tool";
-  return ar.length > 1 ? `${name} (+${ar.length - 1} more)` : name;
+/** Pending approvals as plain sentences ("Create private playlist “Late Drive”"). */
+function hitlActions(hitl: unknown): string[] {
+  const fallback = ["Make a change to your Spotify account"];
+  if (!hitl || typeof hitl !== "object") return fallback;
+  const ar = (hitl as { action_requests?: unknown }).action_requests;
+  if (!Array.isArray(ar) || ar.length === 0) return fallback;
+  return ar.map((raw) => {
+    const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const name = typeof r.name === "string" ? r.name : typeof r.action === "string" ? r.action : "";
+    const argsRaw = r.args ?? r.arguments;
+    const args = argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw) ? (argsRaw as Record<string, unknown>) : {};
+    return name ? describeAction(name, args) : fallback[0]!;
+  });
 }
+
+const STARTERS_CONNECTED = [
+  "Find artists like the ones I’ve had on repeat lately",
+  "Up-and-coming indie acts worth hearing this year",
+  "Build a late-night drive playlist from my taste",
+  "What have I been listening to most this month?",
+];
+
+const STARTERS_ANON = [
+  "Up-and-coming indie acts worth hearing this year",
+  "Albums like Radiohead’s In Rainbows",
+  "What’s happening in UK jazz right now?",
+];
 
 function parseSseChunks(buffer: string): {
   events: { event: string; data: Record<string, unknown> }[];
@@ -222,8 +254,6 @@ function parseSseChunks(buffer: string): {
   return { events, rest };
 }
 
-const TOOLS_PANEL_LS = "tempotrove-tools-panel";
-
 export default function HomePage() {
   const [fromId] = useState(() => {
     if (typeof window === "undefined") return `web-${crypto.randomUUID()}`;
@@ -247,7 +277,6 @@ export default function HomePage() {
       content: DEFAULT_SYSTEM_MESSAGE,
     },
   ]);
-  const [activityTrace, setActivityTrace] = useState<ToolTraceEntry[]>([]);
   /** Human-in-the-loop: same LangGraph thread until user approves or rejects (POST /chat/resume). */
   const [pendingHitl, setPendingHitl] = useState<Record<string, unknown> | null>(null);
   const [llmKeyStatus, setLlmKeyStatus] = useState<LlmKeyStatus | null>(null);
@@ -261,25 +290,14 @@ export default function HomePage() {
   const [showLlmOpenai, setShowLlmOpenai] = useState(false);
   const [showLlmAnthropic, setShowLlmAnthropic] = useState(false);
 
-  // Must match SSR (always start open). Reading localStorage in useState breaks hydration
-  // when the user had collapsed the panel — server HTML ≠ first client tree (React #418).
-  const [toolsOpen, setToolsOpenState] = useState(true);
-  const setToolsOpen = useCallback((open: boolean) => {
-    setToolsOpenState(open);
-    try {
-      localStorage.setItem(TOOLS_PANEL_LS, open ? "1" : "0");
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
-  useEffect(() => {
-    try {
-      if (localStorage.getItem(TOOLS_PANEL_LS) === "0") setToolsOpenState(false);
-    } catch {
-      /* ignore */
-    }
-  }, []);
+  /** Tool currently running in a streamed turn (null once text is flowing again). */
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
+  /** Phone layout: sidebar is an off-canvas drawer. */
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  /** Follow new content only while the reader is already at the bottom. */
+  const stickToBottom = useRef(true);
 
   const list = useMemo(() => messages.filter((m) => m.role !== "system"), [messages]);
   const spotifyUserLabel = useMemo(() => {
@@ -293,17 +311,38 @@ export default function HomePage() {
     () => [...chatSessions].sort((a, b) => b.updatedAt - a.updatedAt),
     [chatSessions],
   );
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-  const [compact, setCompact] = useState(false);
+  const scrollToBottom = useCallback(() => {
+    stickToBottom.current = true;
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  const onThreadScroll = useCallback(() => {
+    const el = threadRef.current;
+    if (el) stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(max-width: 768px)");
-    const sync = () => setCompact(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
-  }, []);
+    const el = threadRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages, liveStatus, busy, pendingHitl]);
+
+  // Grow the composer with its content, up to the CSS max-height.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [input]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
 
   const storageScope = spotifyUser?.id ?? "anon";
 
@@ -343,15 +382,17 @@ export default function HomePage() {
     });
     setConversationId(id);
     setMessages([{ role: "system", content: DEFAULT_SYSTEM_MESSAGE }]);
-    setActivityTrace([]);
     setPendingHitl(null);
+    setDrawerOpen(false);
+    stickToBottom.current = true;
   }, [spotifyUser?.id]);
 
   const selectChat = useCallback(
     (id: string) => {
+      setDrawerOpen(false);
       if (id === conversationId || busy) return;
+      stickToBottom.current = true;
       setConversationId(id);
-      setActivityTrace([]);
       setPendingHitl(null);
     },
     [conversationId, busy],
@@ -748,7 +789,6 @@ export default function HomePage() {
     const decisions = Array.from({ length: n }, () => ({ type: kind }));
     const requestId = crypto.randomUUID();
     setBusy(true);
-    setActivityTrace([]);
     try {
       const res = await fetchWithTimeout(
         agentApiUrl("/chat/resume"),
@@ -784,13 +824,12 @@ export default function HomePage() {
         hitl?: unknown;
       };
       const reply = typeof data.reply === "string" ? data.reply : "(no reply)";
-      setActivityTrace(normalizeToolTrace(data.tool_trace));
       if (data.hitl_pending && data.hitl && typeof data.hitl === "object") {
         setPendingHitl(data.hitl as Record<string, unknown>);
       } else {
         setPendingHitl(null);
       }
-      setMessages((m) => [...m, { role: "assistant", content: reply }]);
+      setMessages((m) => [...m, { role: "assistant", content: reply, toolTrace: normalizeToolTrace(data.tool_trace) }]);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setMessages((m) => [
@@ -803,12 +842,12 @@ export default function HomePage() {
     } finally {
       touchSession(conversationId);
       setBusy(false);
-      queueMicrotask(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }));
+      setLiveStatus(null);
     }
   }
 
-  async function send() {
-    const body = input.trim();
+  async function send(preset?: string) {
+    const body = (preset ?? input).trim();
     if (!body || busy) return;
     if (pendingHitl) {
       setMessages((m) => [
@@ -816,7 +855,7 @@ export default function HomePage() {
         {
           role: "assistant",
           content:
-            "There is a **pending Spotify or file action** waiting for approval. Use **Approve** or **Reject** above the input first.",
+            "There’s a change waiting for your OK. Choose **Approve** or **Don’t do it** above the message box first.",
         },
       ]);
       return;
@@ -824,7 +863,7 @@ export default function HomePage() {
     const requestId = crypto.randomUUID();
     setInput("");
     setBusy(true);
-    setActivityTrace([]);
+    scrollToBottom();
     setMessages((m) => [...m, { role: "user", content: body }]);
     setChatSessions((prev) => {
       const next = prev.map((s) => {
@@ -894,6 +933,7 @@ export default function HomePage() {
           for (const { event, data } of events) {
             if (event === "token" && typeof data.text === "string" && data.text) {
               assistantText += data.text;
+              setLiveStatus(null);
               setMessages((m) => {
                 const copy = [...m];
                 const last = copy.length - 1;
@@ -903,16 +943,7 @@ export default function HomePage() {
                 return copy;
               });
             } else if (event === "tool" && typeof data.name === "string") {
-              const toolName = data.name;
-              setActivityTrace((prev) => [
-                ...prev,
-                {
-                  kind: "tool_call" as const,
-                  name: toolName,
-                  args: {},
-                  id: `live-${prev.length}-${toolName}`,
-                },
-              ]);
+              setLiveStatus(data.name);
             } else if (event === "done") {
               gotDone = true;
               const serverRaw = typeof data.reply === "string" ? data.reply : "";
@@ -924,7 +955,8 @@ export default function HomePage() {
                   ? serverRaw
                   : localTrim || serverRaw || "(no reply)";
               assistantText = reply;
-              setActivityTrace(normalizeToolTrace(data.tool_trace));
+              const doneTrace = normalizeToolTrace(data.tool_trace);
+              setLiveStatus(null);
               if (data.hitl_pending && data.hitl && typeof data.hitl === "object") {
                 setPendingHitl(data.hitl as Record<string, unknown>);
               } else {
@@ -934,7 +966,7 @@ export default function HomePage() {
                 const copy = [...m];
                 const last = copy.length - 1;
                 if (copy[last]?.role === "assistant") {
-                  copy[last] = { role: "assistant", content: reply };
+                  copy[last] = { role: "assistant", content: reply, toolTrace: doneTrace };
                 }
                 return copy;
               });
@@ -1000,13 +1032,12 @@ export default function HomePage() {
         hitl?: unknown;
       };
       const reply = typeof data.reply === "string" ? data.reply : "(no reply)";
-      setActivityTrace(normalizeToolTrace(data.tool_trace));
       if (data.hitl_pending && data.hitl && typeof data.hitl === "object") {
         setPendingHitl(data.hitl as Record<string, unknown>);
       } else {
         setPendingHitl(null);
       }
-      setMessages((m) => [...m, { role: "assistant", content: reply }]);
+      setMessages((m) => [...m, { role: "assistant", content: reply, toolTrace: normalizeToolTrace(data.tool_trace) }]);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const streamHint =
@@ -1021,793 +1052,352 @@ export default function HomePage() {
     } finally {
       touchSession(conversationId);
       setBusy(false);
-      queueMicrotask(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }));
+      setLiveStatus(null);
     }
   }
 
-  const sidebarBtn = {
-    padding: "8px 10px",
-    borderRadius: 10,
-    border: "1px solid rgba(255,255,255,0.14)",
-    background: "rgba(255,255,255,0.06)",
-    color: "#f3f4f6",
-    cursor: "pointer",
-    fontSize: 12,
-  } as const;
+  const activeTitle = chatSessions.find((s) => s.id === conversationId)?.title ?? "New chat";
+  const lastMsg = list[list.length - 1];
+  const awaitingText = busy && !(lastMsg?.role === "assistant" && lastMsg.content);
+  const activityLabel = liveStatus ? toolLabel(liveStatus) : awaitingText ? "Thinking" : "";
+  const activity = busy && activityLabel ? (
+    <div className="activity" role="status">
+      <span className="bars" aria-hidden>
+        <i />
+        <i />
+        <i />
+      </span>
+      {activityLabel}…
+    </div>
+  ) : null;
+  const pendingActions = hitlActions(pendingHitl);
+  const keysSaved = Boolean(llmKeyStatus?.has_openai || llmKeyStatus?.has_anthropic);
+  const canSend = !busy && !pendingHitl && Boolean(input.trim());
 
   return (
-    <main
-      style={{
-        height: "100dvh",
-        maxHeight: "100dvh",
-        overflow: "hidden",
-        background: "#0f172a",
-        color: "#e5e7eb",
-        boxSizing: "border-box",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          flexDirection: compact ? "column" : "row",
-          maxWidth: compact ? "100%" : 1320,
-          margin: "0 auto",
-          height: "100%",
-          minHeight: 0,
-          boxSizing: "border-box",
-          padding: compact ? "0 10px 10px" : 0,
-        }}
-      >
-        <aside
-          style={{
-            width: compact ? "100%" : 272,
-            maxHeight: compact ? "min(44vh, 380px)" : undefined,
-            flexShrink: 0,
-            borderRight: compact ? "none" : "1px solid rgba(255,255,255,0.08)",
-            borderBottom: compact ? "1px solid rgba(255,255,255,0.08)" : "none",
-            display: "flex",
-            flexDirection: "column",
-            padding: compact ? "12px 0" : "14px 12px",
-            gap: 14,
-            minHeight: 0,
-            overflowY: "auto",
-          }}
-        >
-          <div
-            style={{
-              fontSize: 20,
-              fontWeight: 800,
-              letterSpacing: -0.5,
-              lineHeight: 1.15,
-              background: "linear-gradient(110deg, #34d399 0%, #a78bfa 42%, #22d3ee 88%)",
-              WebkitBackgroundClip: "text",
-              color: "transparent",
-              backgroundClip: "text",
-            }}
-          >
+    <div className="app" data-drawer={drawerOpen ? "open" : "closed"}>
+      <button type="button" className="scrim" aria-label="Close menu" tabIndex={-1} onClick={() => setDrawerOpen(false)} />
+
+      <aside className="sidebar" id="sidebar" aria-label="Chats and account">
+        <div className="sidebar-head">
+          <div className="brand">
+            <BrandMark className="brand-mark" />
             {APP_NAME}
           </div>
+          <button type="button" className="icon-btn sidebar-close" aria-label="Close menu" onClick={() => setDrawerOpen(false)}>
+            <CloseIcon />
+          </button>
+        </div>
+
+        <button type="button" className="btn btn-block" onClick={() => newChat()} disabled={busy}>
+          <PlusIcon size={18} />
+          New chat
+        </button>
+
+        <nav className="chats" aria-label="Chats">
+          <h2 className="section-label">Chats</h2>
+          <ul className="chat-list">
+            {sortedSessions.map((s) => {
+              const active = s.id === conversationId;
+              return (
+                <li key={s.id} className="chat-row" data-active={active}>
+                  <button
+                    type="button"
+                    className="chat-open"
+                    aria-current={active ? "page" : undefined}
+                    disabled={busy && !active}
+                    onClick={() => selectChat(s.id)}
+                  >
+                    {s.title}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn chat-delete"
+                    aria-label={`Delete chat: ${s.title}`}
+                    onClick={(e) => deleteChat(s.id, e)}
+                    disabled={busy}
+                  >
+                    <TrashIcon size={16} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+
+        <div className="sidebar-foot">
           {spotifyUser ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <span style={{ color: "#9ca3af", fontSize: 11, lineHeight: 1.35 }}>{spotifyUserLabel}</span>
-              <button
-                type="button"
-                onClick={() => void logoutSpotify()}
-                disabled={authBusy}
-                style={{ ...sidebarBtn, opacity: authBusy ? 0.6 : 1 }}
-              >
+            <div className="account">
+              <span className="avatar" aria-hidden>
+                {(spotifyUser.display_name || spotifyUser.id || "?").trim().charAt(0).toUpperCase()}
+              </span>
+              <span className="account-name" title={spotifyUserLabel}>
+                {spotifyUser.display_name?.trim() || spotifyUser.id}
+                <span className="account-sub">Spotify connected</span>
+              </span>
+              <button type="button" className="btn btn-sm" onClick={() => void logoutSpotify()} disabled={authBusy}>
                 Log out
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => void connectSpotify()}
-              disabled={authBusy}
-              style={{
-                padding: "8px 12px",
-                borderRadius: 10,
-                border: "1px solid rgba(52,211,153,0.45)",
-                background: "linear-gradient(180deg, rgba(52,211,153,0.22) 0%, rgba(29,185,84,0.12) 100%)",
-                color: "#f3f4f6",
-                cursor: authBusy ? "not-allowed" : "pointer",
-                fontSize: 12,
-                fontWeight: 600,
-              }}
-            >
+            <button type="button" className="btn btn-primary btn-block" onClick={() => void connectSpotify()} disabled={authBusy}>
               {authBusy ? "Connecting…" : "Connect Spotify"}
             </button>
           )}
 
-          <div
-            style={{
-              borderBottom: "1px solid rgba(255,255,255,0.08)",
-              paddingBottom: 12,
-              marginBottom: 8,
-            }}
-          >
-            <div style={{ fontSize: 11, fontWeight: 700, color: "#e5e7eb", marginBottom: 6 }}>LLM API keys</div>
-            {!spotifyUser ? (
-              <p style={{ fontSize: 10, color: "#9ca3af", margin: 0, lineHeight: 1.45 }}>
-                Connect Spotify to save your OpenAI or Anthropic key (encrypted on the server).
-              </p>
-            ) : llmKeyStatus == null ? (
-              <p style={{ fontSize: 10, color: "#9ca3af", margin: 0 }}>Loading…</p>
-            ) : llmKeyStatus && !llmKeyStatus.byok_server_enabled ? (
-              <p style={{ fontSize: 10, color: "#fcd34d", margin: 0, lineHeight: 1.45 }}>
-                BYOK not enabled on this server (operator sets <code style={{ color: "#fde68a" }}>USER_LLM_KEYS_FERNET_KEY</code>).
-              </p>
-            ) : llmKeyStatus ? (
-              <>
-                <p style={{ fontSize: 10, color: "#9ca3af", margin: "0 0 8px", lineHeight: 1.4 }}>
-                  OpenAI {llmKeyStatus.has_openai ? "✓" : "—"} · Anthropic {llmKeyStatus.has_anthropic ? "✓" : "—"}
-                  {llmKeyStatus.has_openai && llmKeyStatus.has_anthropic && <> · {llmKeyStatus.provider ?? "?"}</>}
+          <details className="keys">
+            <summary>
+              <span>Your AI key{keysSaved ? " · saved" : ""}</span>
+              <ChevronDownIcon size={16} />
+            </summary>
+            <div className="keys-body">
+              {!spotifyUser ? (
+                <p className="hint">Connect Spotify first, then you can save your own OpenAI or Anthropic key. Keys are encrypted on the server.</p>
+              ) : llmKeyStatus == null ? (
+                <p className="hint">Loading…</p>
+              ) : !llmKeyStatus.byok_server_enabled ? (
+                <p className="hint hint-warn">
+                  This server isn’t set up to store personal keys (the operator sets <code>USER_LLM_KEYS_FERNET_KEY</code>).
                 </p>
-                <div style={{ display: "flex", alignItems: "stretch", gap: 6, marginBottom: 8 }}>
-                  <input
-                    type={showLlmOpenai ? "text" : "password"}
-                    autoComplete="off"
-                    spellCheck={false}
+              ) : (
+                <>
+                  <p className="hint">
+                    Optional. Use your own key instead of the shared one. OpenAI {llmKeyStatus.has_openai ? "saved" : "not set"},
+                    Anthropic {llmKeyStatus.has_anthropic ? "saved" : "not set"}
+                    {llmKeyStatus.has_openai && llmKeyStatus.has_anthropic && llmKeyStatus.provider
+                      ? `; using ${llmKeyStatus.provider === "anthropic" ? "Anthropic" : "OpenAI"}.`
+                      : "."}
+                  </p>
+                  <KeyField
+                    label="OpenAI API key"
+                    placeholder={llmKeyStatus.has_openai ? "Replace OpenAI key" : "OpenAI key (sk-…)"}
                     value={llmOpenaiInput}
-                    onChange={(e) => {
-                      setLlmOpenaiInput(e.target.value);
+                    shown={showLlmOpenai}
+                    onToggle={() => setShowLlmOpenai((v) => !v)}
+                    onChange={(v) => {
+                      setLlmOpenaiInput(v);
                       setLlmKeysInlineError(null);
                     }}
-                    placeholder={llmKeyStatus.has_openai ? "New OpenAI key" : "OpenAI sk-…"}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      padding: "9px 10px",
-                      lineHeight: 1.45,
-                      minHeight: 40,
-                      boxSizing: "border-box",
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.12)",
-                      background: "rgba(0,0,0,0.35)",
-                      color: "#f3f4f6",
-                      fontSize: 12,
-                    }}
                   />
-                  <button
-                    type="button"
-                    aria-label={showLlmOpenai ? "Hide OpenAI key" : "Show OpenAI key"}
-                    onClick={() => setShowLlmOpenai((v) => !v)}
-                    style={{
-                      flexShrink: 0,
-                      width: 40,
-                      minHeight: 40,
-                      padding: 0,
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.14)",
-                      background: "rgba(255,255,255,0.06)",
-                      color: "#9ca3af",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    {showLlmOpenai ? (
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
-                        <line x1="1" y1="1" x2="23" y2="23" />
-                      </svg>
-                    ) : (
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                        <circle cx="12" cy="12" r="3" />
-                      </svg>
-                    )}
-                  </button>
-                </div>
-                <div style={{ display: "flex", alignItems: "stretch", gap: 6, marginBottom: 8 }}>
-                  <input
-                    type={showLlmAnthropic ? "text" : "password"}
-                    autoComplete="off"
-                    spellCheck={false}
+                  <KeyField
+                    label="Anthropic API key"
+                    placeholder={llmKeyStatus.has_anthropic ? "Replace Anthropic key" : "Anthropic key (sk-ant-…)"}
                     value={llmAnthropicInput}
-                    onChange={(e) => {
-                      setLlmAnthropicInput(e.target.value);
+                    shown={showLlmAnthropic}
+                    onToggle={() => setShowLlmAnthropic((v) => !v)}
+                    onChange={(v) => {
+                      setLlmAnthropicInput(v);
                       setLlmKeysInlineError(null);
                     }}
-                    placeholder={llmKeyStatus.has_anthropic ? "New Anthropic key" : "Anthropic sk-ant-…"}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      padding: "9px 10px",
-                      lineHeight: 1.45,
-                      minHeight: 40,
-                      boxSizing: "border-box",
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.12)",
-                      background: "rgba(0,0,0,0.35)",
-                      color: "#f3f4f6",
-                      fontSize: 12,
-                    }}
                   />
-                  <button
-                    type="button"
-                    aria-label={showLlmAnthropic ? "Hide Anthropic key" : "Show Anthropic key"}
-                    onClick={() => setShowLlmAnthropic((v) => !v)}
-                    style={{
-                      flexShrink: 0,
-                      width: 40,
-                      minHeight: 40,
-                      padding: 0,
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.14)",
-                      background: "rgba(255,255,255,0.06)",
-                      color: "#9ca3af",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    {showLlmAnthropic ? (
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
-                        <line x1="1" y1="1" x2="23" y2="23" />
-                      </svg>
-                    ) : (
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                        <circle cx="12" cy="12" r="3" />
-                      </svg>
-                    )}
-                  </button>
-                </div>
-                {llmOpenaiInput.trim() && llmAnthropicInput.trim() ? (
-                  <select
-                    value={llmProviderChoice}
-                    onChange={(e) => setLlmProviderChoice(e.target.value as "openai" | "anthropic")}
-                    style={{
-                      width: "100%",
-                      marginBottom: 6,
-                      padding: "5px 8px",
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.15)",
-                      background: "rgba(0,0,0,0.35)",
-                      color: "#f3f4f6",
-                      fontSize: 11,
-                    }}
-                  >
-                    <option value="openai">Use OpenAI</option>
-                    <option value="anthropic">Use Anthropic</option>
-                  </select>
-                ) : null}
-                {llmKeysInlineError ? (
-                  <p style={{ fontSize: 10, color: "#fecaca", margin: "0 0 8px", lineHeight: 1.45 }}>{llmKeysInlineError}</p>
-                ) : null}
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  <button
-                    type="button"
-                    disabled={llmKeysBusy || (!llmOpenaiInput.trim() && !llmAnthropicInput.trim())}
-                    onClick={() => void saveLlmKeys()}
-                    style={{
-                      padding: "5px 8px",
-                      borderRadius: 8,
-                      border: "1px solid rgba(52,211,153,0.35)",
-                      background: "rgba(52,211,153,0.12)",
-                      color: "#f3f4f6",
-                      fontSize: 10,
-                      cursor: llmKeysBusy ? "not-allowed" : "pointer",
-                    }}
-                  >
-                    {llmKeysBusy ? "…" : "Save"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={llmKeysBusy || (!llmKeyStatus.has_openai && !llmKeyStatus.has_anthropic)}
-                    onClick={() => void clearLlmKeys()}
-                    style={{
-                      padding: "5px 8px",
-                      borderRadius: 8,
-                      border: "1px solid rgba(248,113,113,0.35)",
-                      background: "rgba(248,113,113,0.08)",
-                      color: "#fecaca",
-                      fontSize: 10,
-                      cursor: llmKeysBusy ? "not-allowed" : "pointer",
-                    }}
-                  >
-                    Clear
-                  </button>
-                </div>
-              </>
-            ) : null}
-          </div>
-
-          <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-            <div
-              style={{
-                fontSize: 10,
-                fontWeight: 700,
-                color: "#9ca3af",
-                marginBottom: 8,
-                letterSpacing: 0.6,
-                textTransform: "uppercase",
-              }}
-            >
-              Chats
-            </div>
-            <button
-              type="button"
-              onClick={() => newChat()}
-              disabled={busy}
-              style={{
-                ...sidebarBtn,
-                width: "100%",
-                borderStyle: "dashed",
-                marginBottom: 8,
-                cursor: busy ? "not-allowed" : "pointer",
-              }}
-            >
-              + New chat
-            </button>
-            <div
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                paddingRight: 2,
-              }}
-            >
-              {sortedSessions.map((s) => {
-                const active = s.id === conversationId;
-                return (
-                  <div
-                    key={s.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => selectChat(s.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        selectChat(s.id);
-                      }
-                    }}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      padding: "8px 8px",
-                      borderRadius: 10,
-                      border: active ? "1px solid rgba(52,211,153,0.35)" : "1px solid rgba(255,255,255,0.08)",
-                      background: active ? "rgba(52,211,153,0.12)" : "rgba(255,255,255,0.04)",
-                      cursor: busy ? "not-allowed" : "pointer",
-                      fontSize: 12,
-                      color: "#e5e7eb",
-                    }}
-                  >
-                    <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {s.title}
-                    </span>
+                  {llmOpenaiInput.trim() && llmAnthropicInput.trim() ? (
+                    <label className="hint">
+                      Which one should chat use?
+                      <select
+                        className="input"
+                        style={{ width: "100%", marginTop: 6 }}
+                        value={llmProviderChoice}
+                        onChange={(e) => setLlmProviderChoice(e.target.value as "openai" | "anthropic")}
+                      >
+                        <option value="openai">OpenAI</option>
+                        <option value="anthropic">Anthropic</option>
+                      </select>
+                    </label>
+                  ) : null}
+                  {llmKeysInlineError ? (
+                    <p className="hint hint-danger" role="alert">
+                      {llmKeysInlineError}
+                    </p>
+                  ) : null}
+                  <div className="row">
                     <button
                       type="button"
-                      title="Delete chat"
-                      onClick={(e) => deleteChat(s.id, e)}
-                      disabled={busy}
-                      style={{
-                        flexShrink: 0,
-                        width: 22,
-                        height: 22,
-                        lineHeight: "20px",
-                        padding: 0,
-                        borderRadius: 6,
-                        border: "none",
-                        background: "rgba(0,0,0,0.25)",
-                        color: "#9ca3af",
-                        cursor: busy ? "not-allowed" : "pointer",
-                        fontSize: 14,
-                      }}
+                      className="btn btn-sm btn-primary"
+                      disabled={llmKeysBusy || (!llmOpenaiInput.trim() && !llmAnthropicInput.trim())}
+                      onClick={() => void saveLlmKeys()}
                     >
-                      ×
+                      {llmKeysBusy ? "Saving…" : "Save key"}
                     </button>
+                    {keysSaved ? (
+                      <button type="button" className="btn btn-sm btn-danger" disabled={llmKeysBusy} onClick={() => void clearLlmKeys()}>
+                        Remove saved keys
+                      </button>
+                    ) : null}
+                  </div>
+                </>
+              )}
+            </div>
+          </details>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Open menu"
+            aria-controls="sidebar"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen(true)}
+          >
+            <MenuIcon />
+          </button>
+          <div className="topbar-title">{list.length ? activeTitle : APP_NAME}</div>
+          <button type="button" className="icon-btn" aria-label="New chat" onClick={() => newChat()} disabled={busy}>
+            <PlusIcon />
+          </button>
+        </header>
+
+        {apiReachable === false ? (
+          <div className="banner banner-danger" role="alert">
+            TempoTrove can’t reach its server right now. Check your connection and try again in a minute.
+          </div>
+        ) : agentWarmup?.prewarm && agentWarmup.ready === false ? (
+          <div className="banner" role="status">
+            Warming up — your first reply may take a little longer.
+          </div>
+        ) : null}
+
+        <div className="thread" ref={threadRef} onScroll={onThreadScroll}>
+          <div className="thread-inner">
+            {list.length === 0 ? (
+              <section className="welcome">
+                <h1>What do you want to hear?</h1>
+                <p>
+                  {spotifyUser
+                    ? "Ask for something new, something like an artist you love, or a playlist for a mood. I’ll check your library so the picks are new to you."
+                    : "Connect Spotify and I can learn your taste, find music you haven’t saved yet, and build playlists in your account."}
+                </p>
+                {!spotifyUser && authReady ? (
+                  <p>
+                    <button type="button" className="btn btn-primary" onClick={() => void connectSpotify()} disabled={authBusy}>
+                      {authBusy ? "Connecting…" : "Connect Spotify"}
+                    </button>
+                  </p>
+                ) : null}
+                <ul className="starters">
+                  {(spotifyUser ? STARTERS_CONNECTED : STARTERS_ANON).map((text) => (
+                    <li key={text}>
+                      <button type="button" className="starter" disabled={busy} onClick={() => void send(text)}>
+                        {text}
+                        <ArrowRightIcon size={18} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : (
+              list.map((m, i) => {
+                const last = i === list.length - 1;
+                if (m.role === "user") {
+                  return (
+                    <div key={i} className={`msg msg-user${last ? " msg-enter" : ""}`}>
+                      <div className="bubble">{m.content}</div>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={i} className="msg msg-assistant">
+                    {m.content ? <ChatMarkdown text={m.content} /> : null}
+                    {last ? activity : null}
+                    {m.toolTrace?.length && !(last && busy) ? <ToolSteps entries={m.toolTrace} /> : null}
                   </div>
                 );
-              })}
-            </div>
+              })
+            )}
+            {activity && lastMsg?.role !== "assistant" ? <div className="msg msg-assistant msg-enter">{activity}</div> : null}
           </div>
-        </aside>
+        </div>
 
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            minWidth: 0,
-            minHeight: 0,
-            overflow: "hidden",
-          }}
-        >
-          {apiReachable === false && (
-            <div
-              style={{
-                padding: "10px 14px",
-                borderBottom: "1px solid rgba(248,113,113,0.25)",
-                background: "rgba(248,113,113,0.1)",
-                color: "#fecaca",
-                fontSize: 12,
-              }}
-            >
-              Can’t reach the API. Start the backend or fix <code style={{ color: "#fde68a" }}>AGENT_API_URL</code>.
-            </div>
-          )}
-          {apiReachable !== false && agentWarmup?.prewarm && agentWarmup.ready === false && (
-            <div
-              style={{
-                padding: "10px 14px",
-                borderBottom: "1px solid rgba(96,165,250,0.2)",
-                background: "rgba(96,165,250,0.08)",
-                color: "#bfdbfe",
-                fontSize: 12,
-              }}
-            >
-              Warming up the assistant — first reply may take a moment.
-            </div>
-          )}
-
-          <div
-            style={{
-              flex: 1,
-              display: "flex",
-              flexDirection: compact ? "column" : "row",
-              minHeight: 0,
-              overflow: "hidden",
-            }}
-          >
-            <section
-              style={{
-                flex: 1,
-                minWidth: 0,
-                minHeight: 0,
-                display: "flex",
-                flexDirection: "column",
-                border: "1px solid rgba(167,139,250,0.1)",
-                borderRadius: 0,
-                background: "linear-gradient(165deg, rgba(255,255,255,0.04) 0%, rgba(15,23,42,0.5) 100%)",
-                margin: compact ? "8px 0 0" : 12,
-                marginRight: compact ? 0 : 0,
-                borderTopLeftRadius: compact ? 12 : 16,
-                borderBottomLeftRadius: compact ? 12 : 16,
-                borderTopRightRadius: compact ? 12 : !compact && toolsOpen ? 0 : 16,
-                borderBottomRightRadius: compact ? 12 : !compact && toolsOpen ? 0 : 16,
-                overflow: "hidden",
-              }}
-            >
-            <div style={{ padding: "12px 16px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-              <div style={{ color: "#c7cad1", fontSize: 12 }}>{messages[0]?.content}</div>
-            </div>
-
-            <div style={{ padding: 16, flex: 1, overflow: "auto", minHeight: 0 }}>
-              {list.map((m, i) => (
-                <div
-                  key={i}
-                  style={{
-                    display: "flex",
-                    justifyContent: m.role === "user" ? "flex-end" : "flex-start",
-                    marginBottom: 12,
-                  }}
-                >
-                  <div
-                    style={{
-                      maxWidth: "90%",
-                      padding: "10px 12px",
-                      borderRadius: 14,
-                      whiteSpace: m.role === "assistant" ? "normal" : "pre-wrap",
-                      lineHeight: m.role === "assistant" ? 1.28 : 1.35,
-                      background:
-                        m.role === "user"
-                          ? "rgba(29,185,84,0.20)"
-                          : "rgba(255,255,255,0.06)",
-                      border:
-                        m.role === "user"
-                          ? "1px solid rgba(29,185,84,0.35)"
-                          : "1px solid rgba(255,255,255,0.10)",
-                    }}
-                  >
-                    {m.role === "assistant" ? <ChatMarkdown text={m.content} /> : m.content}
-                  </div>
+        <div className="dock">
+          <div className="dock-inner">
+            {pendingHitl ? (
+              <section className="approval" aria-live="polite">
+                <h2>Approve this change to your Spotify?</h2>
+                <ul>
+                  {pendingActions.map((a, i) => (
+                    <li key={i}>{a}</li>
+                  ))}
+                </ul>
+                <div className="row">
+                  <button type="button" className="btn btn-primary" onClick={() => void sendHitlResume("approve")} disabled={busy}>
+                    Approve
+                  </button>
+                  <button type="button" className="btn" onClick={() => void sendHitlResume("reject")} disabled={busy}>
+                    Don’t do it
+                  </button>
                 </div>
-              ))}
-              <div ref={bottomRef} />
-            </div>
-
-            <div
-              style={{
-                padding: 16,
-                borderTop: "1px solid rgba(255,255,255,0.08)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
+              </section>
+            ) : null}
+            <form
+              className="composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void send();
               }}
             >
-              {pendingHitl && (
-                <div
-                  style={{
-                    padding: "12px 14px",
-                    borderRadius: 12,
-                    border: "1px solid rgba(251,191,36,0.45)",
-                    background: "rgba(251,191,36,0.10)",
-                    color: "#fde68a",
-                    fontSize: 13,
-                    lineHeight: 1.45,
-                  }}
-                >
-                  <strong>Approval required</strong> — {hitlSummary(pendingHitl)}. Approve or reject before Spotify or file
-                  actions run.
-                  <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      onClick={() => void sendHitlResume("approve")}
-                      disabled={busy}
-                      style={{
-                        padding: "8px 14px",
-                        borderRadius: 10,
-                        border: "1px solid rgba(34,197,94,0.45)",
-                        background: "rgba(34,197,94,0.2)",
-                        color: "#f3f4f6",
-                        cursor: busy ? "not-allowed" : "pointer",
-                        fontWeight: 600,
-                        fontSize: 12,
-                      }}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void sendHitlResume("reject")}
-                      disabled={busy}
-                      style={{
-                        padding: "8px 14px",
-                        borderRadius: 10,
-                        border: "1px solid rgba(248,113,113,0.45)",
-                        background: "rgba(248,113,113,0.15)",
-                        color: "#f3f4f6",
-                        cursor: busy ? "not-allowed" : "pointer",
-                        fontWeight: 600,
-                        fontSize: 12,
-                      }}
-                    >
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              )}
-              <div style={{ display: "flex", gap: 10, minWidth: 0, width: "100%", alignItems: "stretch" }}>
-              <input
+              <label className="sr-only" htmlFor="composer-input">
+                Message
+              </label>
+              <textarea
+                id="composer-input"
+                ref={inputRef}
+                rows={1}
                 value={input}
+                enterKeyHint="send"
+                placeholder={pendingHitl ? "Approve or decline above to continue" : "Ask for music, a mood, or a playlist"}
+                disabled={Boolean(pendingHitl)}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void send();
                   }
                 }}
-                placeholder='e.g. "up and coming indie 2026"'
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  padding: "12px 12px",
-                  borderRadius: 12,
-                  border: "1px solid rgba(255,255,255,0.12)",
-                  background: "rgba(0,0,0,0.25)",
-                  color: "#f3f4f6",
-                  outline: "none",
-                  fontSize: 16,
-                }}
-                disabled={busy || Boolean(pendingHitl)}
               />
-              <button
-                type="button"
-                onClick={() => void send()}
-                disabled={busy || !input.trim() || Boolean(pendingHitl)}
-                style={{
-                  flexShrink: 0,
-                  padding: "12px 16px",
-                  minHeight: 44,
-                  borderRadius: 12,
-                  border: "1px solid rgba(29,185,84,0.35)",
-                  background: busy ? "rgba(29,185,84,0.12)" : "rgba(29,185,84,0.18)",
-                  color: "#f3f4f6",
-                  fontWeight: 700,
-                  fontSize: 16,
-                  cursor: busy || !input.trim() ? "not-allowed" : "pointer",
-                }}
-              >
-                {busy ? "Sending…" : "Send"}
+              <button type="submit" className="send" aria-label="Send message" disabled={!canSend}>
+                <SendIcon />
               </button>
-              </div>
-            </div>
-          </section>
-
-            {!compact && !toolsOpen ? (
-              <button
-                type="button"
-                aria-expanded={false}
-                aria-controls="tools-panel"
-                aria-label="Show tools panel"
-                onClick={() => setToolsOpen(true)}
-                style={{
-                  width: 44,
-                  flexShrink: 0,
-                  alignSelf: "stretch",
-                  margin: 12,
-                  marginLeft: 0,
-                  padding: "10px 0",
-                  boxSizing: "border-box",
-                  border: "1px solid rgba(255,255,255,0.08)",
-                  borderRadius: 0,
-                  borderTopRightRadius: 16,
-                  borderBottomRightRadius: 16,
-                  background: "rgba(255,255,255,0.03)",
-                  color: "#e5e7eb",
-                  cursor: "pointer",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 6,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  lineHeight: 1.2,
-                }}
-              >
-                <span
-                  aria-hidden
-                  style={{
-                    writingMode: "vertical-rl",
-                    transform: "rotate(180deg)",
-                    letterSpacing: "0.04em",
-                    textTransform: "uppercase",
-                    color: "#9ca3af",
-                  }}
-                >
-                  Tools
-                </span>
-                <span aria-hidden style={{ color: "#34d399", fontSize: 16, fontWeight: 800 }}>
-                  ‹
-                </span>
-              </button>
-            ) : null}
-
-            {compact && !toolsOpen ? (
-              <button
-                type="button"
-                aria-expanded={false}
-                aria-controls="tools-panel"
-                aria-label="Show tools panel"
-                onClick={() => setToolsOpen(true)}
-                style={{
-                  flexShrink: 0,
-                  width: "100%",
-                  margin: "8px 0 0",
-                  padding: "10px 12px",
-                  borderRadius: 12,
-                  border: "1px dashed rgba(255,255,255,0.16)",
-                  background: "rgba(255,255,255,0.04)",
-                  color: "#c7cad1",
-                  cursor: "pointer",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  textAlign: "center",
-                }}
-              >
-                Tools
-                {activityTrace.length > 0 ? ` · ${activityTrace.length} step${activityTrace.length === 1 ? "" : "s"}` : ""}{" "}
-                · Show
-              </button>
-            ) : null}
-
-            {toolsOpen ? (
-              <aside
-                id="tools-panel"
-                aria-label="Tool trace"
-                style={{
-                  width: compact ? "100%" : 252,
-                  maxHeight: compact ? "min(26vh, 200px)" : undefined,
-                  flexShrink: 0,
-                  margin: compact ? "8px 0 0" : 12,
-                  marginLeft: compact ? 0 : 0,
-                  padding: compact ? 10 : 12,
-                  border: "1px solid rgba(255,255,255,0.08)",
-                  borderRadius: compact ? 12 : 0,
-                  borderTopRightRadius: compact ? 12 : 16,
-                  borderBottomRightRadius: compact ? 12 : 16,
-                  borderTopLeftRadius: compact ? 12 : 0,
-                  borderBottomLeftRadius: compact ? 12 : 0,
-                  background: "rgba(255,255,255,0.03)",
-                  minHeight: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  overflow: "hidden",
-                }}
-              >
-                <div
-                  style={{
-                    flexShrink: 0,
-                    position: "sticky",
-                    top: 0,
-                    zIndex: 2,
-                    alignSelf: "stretch",
-                    marginLeft: compact ? -10 : -12,
-                    marginRight: compact ? -10 : -12,
-                    marginTop: compact ? -10 : -12,
-                    paddingLeft: compact ? 10 : 12,
-                    paddingRight: compact ? 10 : 12,
-                    paddingTop: compact ? 10 : 12,
-                    paddingBottom: compact ? 8 : 10,
-                    background: "#0f172a",
-                    borderBottom: "1px solid rgba(255,255,255,0.08)",
-                  }}
-                >
-                  <div style={{ fontSize: 13, fontWeight: 700, color: "#e5e7eb" }}>Tools</div>
-                  <p style={{ fontSize: 10, color: "#9ca3af", lineHeight: 1.45, margin: "8px 0 0" }}>
-                    Steps from this turn. Some Spotify actions need your approval first.
-                  </p>
-                </div>
-                <div
-                  style={{
-                    flex: 1,
-                    /* Floor height: flex:1 with minHeight:0 alone can shrink below one line and clip "No tools yet." */
-                    minHeight: compact ? 40 : 52,
-                    overflowY: "auto",
-                    overflowX: "hidden",
-                    display: "flex",
-                    flexDirection: "column",
-                  }}
-                >
-                  {activityTrace.length > 0 ? (
-                    <ToolTrace entries={activityTrace} variant="panel" />
-                  ) : (
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: "#6b7280",
-                        lineHeight: 1.5,
-                        padding: compact ? "8px 0 6px" : "10px 0 8px",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {busy ? "Waiting…" : "No tools yet."}
-                    </div>
-                  )}
-                </div>
-                <div
-                  style={{
-                    flexShrink: 0,
-                    paddingTop: 10,
-                    borderTop: "1px solid rgba(255,255,255,0.08)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    aria-controls="tools-panel"
-                    title="Collapse tools panel"
-                    aria-label="Collapse tools panel"
-                    onClick={() => setToolsOpen(false)}
-                    style={{
-                      width: "100%",
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: "1px solid rgba(255,255,255,0.12)",
-                      background: "rgba(0,0,0,0.22)",
-                      color: "#9ca3af",
-                      cursor: "pointer",
-                      fontSize: 11,
-                      fontWeight: 600,
-                    }}
-                  >
-                    Collapse tools panel
-                  </button>
-                </div>
-              </aside>
-            ) : null}
+            </form>
           </div>
         </div>
-      </div>
-    </main>
+      </main>
+    </div>
+  );
+}
+
+function KeyField({
+  label,
+  placeholder,
+  value,
+  shown,
+  onToggle,
+  onChange,
+}: {
+  label: string;
+  placeholder: string;
+  value: string;
+  shown: boolean;
+  onToggle: () => void;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="field">
+      <input
+        className="input"
+        type={shown ? "text" : "password"}
+        aria-label={label}
+        autoComplete="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <button type="button" className="icon-btn" aria-label={shown ? `Hide ${label}` : `Show ${label}`} onClick={onToggle}>
+        {shown ? <EyeOffIcon size={18} /> : <EyeIcon size={18} />}
+      </button>
+    </div>
   );
 }

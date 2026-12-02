@@ -27,6 +27,12 @@ dependencies = [
 
 [project.optional-dependencies]
 playwright = ["playwright>=1.49.0", "langchain-community>=0.3.0"]
+# Local MCP server (src/mcp_server.py) — see docs/MCP.md
+mcp = ["mcp>=1.10"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+tempotrove-mcp = "src.mcp_server:main"
 
 [build-system]
 requires = ["hatchling"]

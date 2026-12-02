@@ -14,7 +14,7 @@
     "lint": "eslint --config .eslintrc.json --max-warnings 0 app components lib"
   },
   "dependencies": {
-    "next": "15.5.14",
+    "next": "15.5.29",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0"
@@ -24,7 +24,10 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "eslint": "^8.57.0",
-    "eslint-config-next": "15.5.14",
+    "eslint-config-next": "15.5.29",
     "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "postcss": "^8.5.23"
   }
 }
