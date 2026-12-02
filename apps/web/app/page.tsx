@@ -985,6 +985,19 @@ export default function HomePage() {
             }
           }
         }
+        if (!gotDone && !assistantText) {
+          // The stream closed without a reply or an error event: never leave an empty bubble.
+          const lost = `No reply came back from the server. Please try again.\n\nrequest_id=${requestId}`;
+          setMessages((m) => {
+            const copy = [...m];
+            const last = copy.length - 1;
+            if (copy[last]?.role === "assistant" && !copy[last].content) {
+              copy[last] = { role: "assistant", content: lost };
+              return copy;
+            }
+            return [...copy, { role: "assistant", content: lost }];
+          });
+        }
         if (!gotDone && assistantText) {
           setMessages((m) => {
             const copy = [...m];
